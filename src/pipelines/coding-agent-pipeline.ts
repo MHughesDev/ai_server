@@ -1,6 +1,6 @@
 /**
  * Coding Agent pipeline – execution ↔ tool ↔ evaluation → synthesis.
- * When harness_autonomous_execution_enabled (L2-99), runs autonomous loop: (execution ↔ tool)* → evaluation → synthesis.
+ * When plan.harness_autonomous_execution (L2-99 / WANT-004), runs orchestrator harness loop then evaluation → synthesis.
  * @see SOW M3 F.5–F.6; L2-99 Harness Readiness Gate; workflows/definitions coding_agent
  */
 
@@ -15,82 +15,30 @@ import { createEvaluationEngine } from "../engines/evaluation_engine.js";
 import { createSynthesisEngine } from "../engines/synthesis_engine.js";
 import { getDefaultToolGateway } from "../gateways/tool-gateway.js";
 import { getTraceContext } from "../observability/context.js";
-import { getObservability } from "../observability/index.js";
-import { randomUUID } from "node:crypto";
 import {
-  buildBudgetExceededEnvelope,
-  HARNESS_TOOL_ITERATION_ABSOLUTE_CAP,
-  isFiniteToolBudget,
-} from "../governance/budget-exceeded.js";
+  emitEngineLifecycleEvent,
+  emitHarnessIterationEvent,
+  emitWorkflowLifecycleEvent,
+} from "../observability/emit-telemetry.js";
+import type { RedactionLevel } from "../observability/redact.js";
+import { randomUUID } from "node:crypto";
+import { RequestDeadlineExceededError } from "../utils/async-deadline.js";
+import {
+  buildDeadlineExceededEnvelope,
+  checkDeadlineBlocked,
+  resolvePipelineDeadline,
+} from "../utils/pipeline-deadline.js";
+import { createPipelineBudgetAccumulator } from "../governance/pipeline-budget.js";
+import {
+  hasToolBudgetRemaining,
+  resolveOrchestratorExecutionSpec,
+  runExecutionToolHarnessLoop,
+} from "../orchestrator/index.js";
 
-/** Default max tool rounds when plan omits `tool_budget` (matches prior router defaults). */
-const DEFAULT_MAX_HARNESS_ITERATIONS = 10;
-
-function hasToolBudgetRemaining(toolCallsCount: number, toolBudget: number): boolean {
-  return toolBudget > 0 && toolCallsCount < toolBudget;
-}
-
-function emitEngineEvent(
-  eventType: "ENGINE_START" | "ENGINE_END",
-  payload: {
-    engine_type: string;
-    invocation_id: string;
-    duration_ms?: number;
-    cost_estimate_usd?: number;
-    tokens_used?: number;
-  }
-): void {
-  const obs = getObservability();
-  const ctx = getTraceContext();
-  if (obs?.events) {
-    obs.events.emit({
-      event_type: eventType,
-      request_id: ctx?.request_id ?? "unknown",
-      trace_id: ctx?.trace_id,
-      timestamp_iso: new Date().toISOString(),
-      redaction_level: "minimal",
-      payload,
-    });
-  }
-}
-
-function emitWorkflowEvent(
-  eventType: "WORKFLOW_START" | "WORKFLOW_END",
-  payload: { workflow_id: string; duration_ms?: number; status?: string }
-): void {
-  const obs = getObservability();
-  const ctx = getTraceContext();
-  if (obs?.events) {
-    obs.events.emit({
-      event_type: eventType,
-      request_id: ctx?.request_id ?? "unknown",
-      trace_id: ctx?.trace_id,
-      timestamp_iso: new Date().toISOString(),
-      redaction_level: "minimal",
-      payload,
-    });
-  }
-}
-
-/** L2-99: Emit harness iteration event for autonomous loop observability. */
-function emitHarnessIteration(payload: {
-  workflow_id: string;
-  iteration: number;
-  tool_calls_so_far: number;
-  proposed_next_action?: string;
-}): void {
-  const obs = getObservability();
-  const ctx = getTraceContext();
-  if (obs?.events) {
-    obs.events.emit({
-      event_type: "HARNESS_ITERATION",
-      request_id: ctx?.request_id ?? "unknown",
-      trace_id: ctx?.trace_id,
-      timestamp_iso: new Date().toISOString(),
-      redaction_level: "minimal",
-      payload,
-    });
-  }
+function pipelineRedactionLevel(policyLevel: string | undefined): RedactionLevel {
+  const level = policyLevel ?? "minimal";
+  if (level === "none" || level === "minimal" || level === "full") return level;
+  return "minimal";
 }
 
 function textToArtifact(text: string, artifactId: string): TypedArtifact {
@@ -116,17 +64,19 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
   return {
     async run(input: PipelineInput): Promise<ResponseEnvelope> {
       const { canonical, plan, retrievalContext } = input;
-      const ctx = getTraceContext();
       const requestId = canonical.request_id;
+      const ctx = getTraceContext();
       const traceId = ctx?.trace_id;
+      const telemetryRedaction = pipelineRedactionLevel(input.policy.redaction_level);
       const workflowId = plan.pipeline_type;
       const workflowStart = Date.now();
       const allowlist = plan.tools_enabled ?? [];
       const toolEngine = createToolEngine(toolGateway ?? getDefaultToolGateway(), { allowlist });
 
-      emitWorkflowEvent("WORKFLOW_START", { workflow_id: workflowId });
+      emitWorkflowLifecycleEvent("WORKFLOW_START", { workflow_id: workflowId }, telemetryRedaction);
 
-      const maxTokens = plan.budgets?.token_budget ?? 1024;
+      /** WANT-004: mode and budgets resolved by orchestrator from plan — no feature-flag or local mode logic. */
+      const execSpec = resolveOrchestratorExecutionSpec(plan);
       const basePrompt = canonical.text || "(no input)";
       const prompt =
         retrievalContext?.contextText && retrievalContext.contextText.length > 0
@@ -145,14 +95,19 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
         roles: input.caller.scopes ?? [],
       };
 
-      /** Autonomous harness: orchestration decided in router → `PipelinePlan.harness_autonomous_execution` (WANT-004). */
-      const autonomousMode =
-        plan.harness_autonomous_execution === true && allowlist.length > 0;
+      const autonomousMode = execSpec.harness_autonomous_execution;
+      const toolBudget = execSpec.budgets.tool_budget;
+      const deadline = resolvePipelineDeadline(
+        execSpec.budgets.deadline_ms,
+        input.request_started_at_ms,
+        workflowStart
+      );
+      const deadlineMs = deadline.planDeadlineMs;
 
-      const toolBudget = plan.budgets?.tool_budget ?? DEFAULT_MAX_HARNESS_ITERATIONS;
-      const deadlineMs = plan.budgets?.deadline_ms;
-
-      const budgets = { token_budget: maxTokens, tool_budget: toolBudget };
+      const budgets = {
+        token_budget: execSpec.budgets.token_budget,
+        tool_budget: toolBudget,
+      };
       const metadata = {
         trace_id: traceId,
         contract_version: "v1",
@@ -166,6 +121,16 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
       let totalExecDuration = 0;
       let accumulatedExecTokens = 0;
       let accumulatedExecCost = 0;
+      const pipelineBudget = createPipelineBudgetAccumulator({
+        token_budget: execSpec.budgets.token_budget,
+        cost_budget_usd: execSpec.budgets.cost_budget_usd,
+      });
+      const budgetCheckCtx = () => ({
+        requestId,
+        pipelineId: plan.pipeline_type,
+        workflowStart,
+        toolCalls: toolCallsCount,
+      });
 
       const runOneExecution = async (
         contextArtifacts: TypedArtifact[],
@@ -194,165 +159,149 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
           budgets,
           metadata,
         };
-        emitEngineEvent("ENGINE_START", { engine_type: "execution", invocation_id: executionInvId });
+        emitEngineLifecycleEvent(
+          "ENGINE_START",
+          { engine_type: "execution", invocation_id: executionInvId },
+          telemetryRedaction
+        );
         const execStart = Date.now();
-        const result = await executionEngine.invoke(executionInv);
+        const result = await deadline.run(() => executionEngine.invoke(executionInv));
         const execDuration = Date.now() - execStart;
-        emitEngineEvent("ENGINE_END", {
-          engine_type: "execution",
-          invocation_id: executionInvId,
-          duration_ms: execDuration,
-          cost_estimate_usd: result.metrics?.cost_estimate_usd,
-          tokens_used: result.metrics?.tokens_used,
-        });
+        emitEngineLifecycleEvent(
+          "ENGINE_END",
+          {
+            engine_type: "execution",
+            invocation_id: executionInvId,
+            duration_ms: execDuration,
+            cost_estimate_usd: result.metrics?.cost_estimate_usd,
+            tokens_used: result.metrics?.tokens_used,
+          },
+          telemetryRedaction
+        );
         return result;
       };
 
       if (autonomousMode) {
-        // L2-99: Autonomous harness loop — (execution ↔ tool)* until budget/deadline/no proposal.
-        let context: TypedArtifact[] = [...inputArtifacts];
-        // One extra execution round may be needed after the last allowed tool so we can block with
-        // BUDGET_EXCEEDED when the model still proposes a tool (parity with `workflows/runner.ts`).
-        const maxIterations = Math.min(
-          Math.max(toolBudget + 1, 1),
-          HARNESS_TOOL_ITERATION_ABSOLUTE_CAP
-        );
-        let iter = 0;
-        let lastOutput: TypedArtifact = textToArtifact(prompt, randomUUID());
+        const harnessOutcome = await runExecutionToolHarnessLoop({
+          spec: execSpec,
+          workflowId,
+          requestId,
+          workflowStart,
+          deadline,
+          allowlist,
+          initialContext: inputArtifacts,
+          basePrompt,
+          callbacks: {
+            onHarnessIteration: (payload) =>
+              emitHarnessIterationEvent(payload, telemetryRedaction),
+            onWorkflowEnd: (payload) =>
+              emitWorkflowLifecycleEvent("WORKFLOW_END", payload, telemetryRedaction),
+            runExecution: async ({ iteration, context, suggestedToolRef }) =>
+              runOneExecution(context, `t_exec_${iteration}`, suggestedToolRef),
+            runTool: async ({ iteration, toolId, lastOutput, arguments: toolArgs }) => {
+              const toolInvId = randomUUID();
+              const toolInv: EngineInvocation = {
+                invocation_id: toolInvId,
+                engine_type: "tool",
+                task: {
+                  task_id: `t_tool_${iteration}`,
+                  task_type: "invoke_tool",
+                  category: "action",
+                  objective: {
+                    formal_spec: {
+                      tool_id: toolId,
+                      parameters: toolArgs ?? { prompt: basePrompt },
+                    },
+                  },
+                  input_artifacts: [lastOutput],
+                },
+                context_artifacts: [lastOutput],
+                actor_context: actorContext,
+                budgets,
+                metadata,
+              };
+              emitEngineLifecycleEvent(
+                "ENGINE_START",
+                { engine_type: "tool", invocation_id: toolInvId },
+                telemetryRedaction
+              );
+              const toolStart = Date.now();
+              const toolResult = await deadline.run(() => toolEngine.invoke(toolInv));
+              emitEngineLifecycleEvent(
+                "ENGINE_END",
+                {
+                  engine_type: "tool",
+                  invocation_id: toolInvId,
+                  duration_ms: Date.now() - toolStart,
+                },
+                telemetryRedaction
+              );
+              return toolResult;
+            },
+          },
+        });
 
-        while (iter < maxIterations) {
-          if (deadlineMs != null && Date.now() - workflowStart > deadlineMs) {
-            break;
-          }
-          const execResult = await runOneExecution(
-            context,
-            `t_exec_${iter}`,
-            allowlist[0]
-          );
-          totalExecDuration += execResult.metrics?.duration_ms ?? 0;
-          accumulatedExecTokens += execResult.metrics?.tokens_used ?? 0;
-          accumulatedExecCost += execResult.metrics?.cost_estimate_usd ?? 0;
-          lastOutput = execResult.result_artifacts[0] ?? lastOutput;
-
-          if (execResult.status !== "success") {
-            emitWorkflowEvent("WORKFLOW_END", {
-              workflow_id: workflowId,
-              duration_ms: Date.now() - workflowStart,
-              status: "error",
+        if (harnessOutcome.status !== "ok") {
+          return harnessOutcome.envelope;
+        }
+        toolCallsCount = harnessOutcome.toolCallsCount;
+        accumulatedExecTokens = harnessOutcome.accumulatedExecTokens;
+        accumulatedExecCost = harnessOutcome.accumulatedExecCost;
+        pipelineBudget.accumulatedTokens = accumulatedExecTokens;
+        pipelineBudget.accumulatedCostUsd = accumulatedExecCost;
+        totalExecDuration = harnessOutcome.totalExecDuration;
+        executionOutput = harnessOutcome.lastOutput;
+        toolOutput = harnessOutcome.lastOutput;
+      } else {
+        // Single-pass: execution → optional one tool → evaluation → synthesis
+        try {
+          executionResult = await runOneExecution(inputArtifacts, "t1");
+        } catch (err) {
+          if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+            emitWorkflowLifecycleEvent(
+              "WORKFLOW_END",
+              {
+                workflow_id: workflowId,
+                duration_ms: Date.now() - workflowStart,
+                status: "error",
+              },
+              telemetryRedaction
+            );
+            return buildDeadlineExceededEnvelope({
+              requestId,
+              pipelineType: plan.pipeline_type,
+              deadlineMs,
+              latencyMs: Date.now() - workflowStart,
             });
-            return {
-              request_id: requestId,
-              status: "error",
-              mode: "sync",
-              error: {
-                code: execResult.error?.code ?? "INTERNAL_ERROR",
-                message: execResult.error?.message ?? "Execution engine failed",
-                detail: execResult.error?.detail,
-              },
-              telemetry: {
-                pipeline: plan.pipeline_type,
-                models_used: [],
-                tool_calls: toolCallsCount,
-                tokens_in: execResult.metrics?.tokens_used ?? 0,
-                tokens_out: 0,
-                cost_usd_est: execResult.metrics?.cost_estimate_usd ?? 0,
-                latency_ms: Date.now() - workflowStart,
-              },
-            };
           }
-
-          const proposed = execResult.proposed_next_action;
-          const wantsTool =
-            proposed?.type === "call_tool" &&
-            typeof proposed.ref === "string" &&
-            allowlist.includes(proposed.ref);
-
-          if (wantsTool && isFiniteToolBudget(toolBudget) && !hasToolBudgetRemaining(toolCallsCount, toolBudget)) {
-            emitWorkflowEvent("WORKFLOW_END", {
+          throw err;
+        }
+        totalExecDuration = executionResult.metrics?.duration_ms ?? 0;
+        pipelineBudget.record(executionResult.metrics);
+        const execBudgetBlocked = pipelineBudget.checkBlocked(budgetCheckCtx());
+        if (execBudgetBlocked) {
+          emitWorkflowLifecycleEvent(
+            "WORKFLOW_END",
+            {
               workflow_id: workflowId,
               duration_ms: Date.now() - workflowStart,
               status: "blocked",
-            });
-            return buildBudgetExceededEnvelope(
-              requestId,
-              workflowId,
-              workflowStart,
-              {
-                dimension: "tool_budget",
-                tool_budget: toolBudget,
-                tool_calls: toolCallsCount,
-              },
-              toolCallsCount
-            );
-          }
-
-          const shouldCallTool = wantsTool && hasToolBudgetRemaining(toolCallsCount, toolBudget);
-
-          if (shouldCallTool && proposed.ref) {
-            const toolId = proposed.ref;
-            const toolInvId = randomUUID();
-            const toolInv: EngineInvocation = {
-              invocation_id: toolInvId,
-              engine_type: "tool",
-              task: {
-                task_id: `t_tool_${iter}`,
-                task_type: "invoke_tool",
-                category: "action",
-                objective: {
-                  formal_spec: {
-                    tool_id: toolId,
-                    parameters: proposed.arguments ?? { prompt: basePrompt },
-                  },
-                },
-                input_artifacts: [lastOutput],
-              },
-              context_artifacts: [lastOutput],
-              actor_context: actorContext,
-              budgets,
-              metadata,
-            };
-            emitEngineEvent("ENGINE_START", { engine_type: "tool", invocation_id: toolInvId });
-            const toolStart = Date.now();
-            const toolResult = await toolEngine.invoke(toolInv);
-            const toolDuration = Date.now() - toolStart;
-            emitEngineEvent("ENGINE_END", {
-              engine_type: "tool",
-              invocation_id: toolInvId,
-              duration_ms: toolDuration,
-            });
-            toolCallsCount++;
-            if (toolResult.status === "success" && toolResult.result_artifacts[0]) {
-              const toolArtifact = toolResult.result_artifacts[0];
-              context = [...context, lastOutput, toolArtifact];
-              lastOutput = toolArtifact;
-            } else {
-              context = [...context, lastOutput];
-            }
-            emitHarnessIteration({
-              workflow_id: workflowId,
-              iteration: iter,
-              tool_calls_so_far: toolCallsCount,
-              proposed_next_action: proposed.type,
-            });
-          } else {
-            break;
-          }
-          iter++;
+            },
+            telemetryRedaction
+          );
+          return execBudgetBlocked;
         }
 
-        executionOutput = lastOutput;
-        toolOutput = lastOutput;
-      } else {
-        // Single-pass: execution → optional one tool → evaluation → synthesis
-        executionResult = await runOneExecution(inputArtifacts, "t1");
-        totalExecDuration = executionResult.metrics?.duration_ms ?? 0;
-
         if (executionResult.status !== "success") {
-          emitWorkflowEvent("WORKFLOW_END", {
-            workflow_id: workflowId,
-            duration_ms: Date.now() - workflowStart,
-            status: "error",
-          });
+          emitWorkflowLifecycleEvent(
+            "WORKFLOW_END",
+            {
+              workflow_id: workflowId,
+              duration_ms: Date.now() - workflowStart,
+              status: "error",
+            },
+            telemetryRedaction
+          );
           return {
             request_id: requestId,
             status: "error",
@@ -395,20 +344,85 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
             budgets,
             metadata,
           };
-          emitEngineEvent("ENGINE_START", { engine_type: "tool", invocation_id: toolInvId });
+          emitEngineLifecycleEvent(
+            "ENGINE_START",
+            { engine_type: "tool", invocation_id: toolInvId },
+            telemetryRedaction
+          );
           const toolStart = Date.now();
-          const toolResult = await toolEngine.invoke(toolInv);
-          const toolDuration = Date.now() - toolStart;
-          emitEngineEvent("ENGINE_END", {
-            engine_type: "tool",
-            invocation_id: toolInvId,
-            duration_ms: toolDuration,
-          });
-          toolCallsCount += 1;
-          if (toolResult.status === "success" && toolResult.result_artifacts[0]) {
-            toolOutput = toolResult.result_artifacts[0];
+          try {
+            const toolResult = await deadline.run(() => toolEngine.invoke(toolInv));
+            const toolDuration = Date.now() - toolStart;
+            emitEngineLifecycleEvent(
+              "ENGINE_END",
+              {
+                engine_type: "tool",
+                invocation_id: toolInvId,
+                duration_ms: toolDuration,
+              },
+              telemetryRedaction
+            );
+            toolCallsCount += 1;
+            pipelineBudget.record(toolResult.metrics);
+            const toolBudgetBlocked = pipelineBudget.checkBlocked(budgetCheckCtx());
+            if (toolBudgetBlocked) {
+              emitWorkflowLifecycleEvent(
+                "WORKFLOW_END",
+                {
+                  workflow_id: workflowId,
+                  duration_ms: Date.now() - workflowStart,
+                  status: "blocked",
+                },
+                telemetryRedaction
+              );
+              return toolBudgetBlocked;
+            }
+            if (toolResult.status === "success" && toolResult.result_artifacts[0]) {
+              toolOutput = toolResult.result_artifacts[0];
+            }
+          } catch (err) {
+            if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+              emitWorkflowLifecycleEvent(
+                "WORKFLOW_END",
+                {
+                  workflow_id: workflowId,
+                  duration_ms: Date.now() - workflowStart,
+                  status: "error",
+                },
+                telemetryRedaction
+              );
+              return buildDeadlineExceededEnvelope({
+                requestId,
+                pipelineType: plan.pipeline_type,
+                deadlineMs,
+                latencyMs: Date.now() - workflowStart,
+                tokensIn: pipelineBudget.accumulatedTokens,
+                costUsdEst: pipelineBudget.accumulatedCostUsd,
+              });
+            }
+            throw err;
           }
         }
+      }
+
+      const preEvalDeadline = checkDeadlineBlocked(deadline, {
+        requestId,
+        pipelineType: plan.pipeline_type,
+        toolCalls: toolCallsCount,
+        tokensIn: pipelineBudget.accumulatedTokens,
+        costUsdEst: pipelineBudget.accumulatedCostUsd,
+      });
+      if (preEvalDeadline) {
+        emitWorkflowLifecycleEvent(
+          "WORKFLOW_END",
+          {
+            workflow_id: workflowId,
+            duration_ms: Date.now() - workflowStart,
+            status: "error",
+          },
+          telemetryRedaction
+        );
+        return preEvalDeadline;
       }
 
       // Step 3: Evaluation
@@ -427,15 +441,64 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
         budgets,
         metadata,
       };
-      emitEngineEvent("ENGINE_START", { engine_type: "evaluation", invocation_id: evalInvId });
+      emitEngineLifecycleEvent(
+        "ENGINE_START",
+        { engine_type: "evaluation", invocation_id: evalInvId },
+        telemetryRedaction
+      );
       const evalStart = Date.now();
-      const evaluationResult = await evaluationEngine.invoke(evalInv);
+      let evaluationResult;
+      try {
+        evaluationResult = await deadline.run(() => evaluationEngine.invoke(evalInv));
+      } catch (err) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+          emitWorkflowLifecycleEvent(
+            "WORKFLOW_END",
+            {
+              workflow_id: workflowId,
+              duration_ms: Date.now() - workflowStart,
+              status: "error",
+            },
+            telemetryRedaction
+          );
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+            toolCalls: toolCallsCount,
+            tokensIn: accumulatedExecTokens,
+            costUsdEst: accumulatedExecCost,
+          });
+        }
+        throw err;
+      }
       const evalDuration = Date.now() - evalStart;
-      emitEngineEvent("ENGINE_END", {
-        engine_type: "evaluation",
-        invocation_id: evalInvId,
-        duration_ms: evalDuration,
-      });
+      emitEngineLifecycleEvent(
+        "ENGINE_END",
+        {
+          engine_type: "evaluation",
+          invocation_id: evalInvId,
+          duration_ms: evalDuration,
+          cost_estimate_usd: evaluationResult.metrics?.cost_estimate_usd,
+          tokens_used: evaluationResult.metrics?.tokens_used,
+        },
+        telemetryRedaction
+      );
+      pipelineBudget.record(evaluationResult.metrics);
+      const evalBudgetBlocked = pipelineBudget.checkBlocked(budgetCheckCtx());
+      if (evalBudgetBlocked) {
+        emitWorkflowLifecycleEvent(
+          "WORKFLOW_END",
+          {
+            workflow_id: workflowId,
+            duration_ms: Date.now() - workflowStart,
+            status: "blocked",
+          },
+          telemetryRedaction
+        );
+        return evalBudgetBlocked;
+      }
 
       const synthesisInput =
         evaluationResult.status === "success" && evaluationResult.result_artifacts[0]
@@ -458,17 +521,64 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
         budgets,
         metadata,
       };
-      emitEngineEvent("ENGINE_START", { engine_type: "synthesis", invocation_id: synthesisInvId });
+      emitEngineLifecycleEvent(
+        "ENGINE_START",
+        { engine_type: "synthesis", invocation_id: synthesisInvId },
+        telemetryRedaction
+      );
       const synthStart = Date.now();
-      const synthesisResult = await synthesisEngine.invoke(synthesisInv);
+      let synthesisResult;
+      try {
+        synthesisResult = await deadline.run(() => synthesisEngine.invoke(synthesisInv));
+      } catch (err) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+          emitWorkflowLifecycleEvent(
+            "WORKFLOW_END",
+            {
+              workflow_id: workflowId,
+              duration_ms: Date.now() - workflowStart,
+              status: "error",
+            },
+            telemetryRedaction
+          );
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+            toolCalls: toolCallsCount,
+            tokensIn: accumulatedExecTokens,
+            costUsdEst: accumulatedExecCost,
+          });
+        }
+        throw err;
+      }
       const synthDuration = Date.now() - synthStart;
-      emitEngineEvent("ENGINE_END", {
-        engine_type: "synthesis",
-        invocation_id: synthesisInvId,
-        duration_ms: synthDuration,
-        cost_estimate_usd: synthesisResult.metrics?.cost_estimate_usd,
-        tokens_used: synthesisResult.metrics?.tokens_used,
-      });
+      emitEngineLifecycleEvent(
+        "ENGINE_END",
+        {
+          engine_type: "synthesis",
+          invocation_id: synthesisInvId,
+          duration_ms: synthDuration,
+          cost_estimate_usd: synthesisResult.metrics?.cost_estimate_usd,
+          tokens_used: synthesisResult.metrics?.tokens_used,
+        },
+        telemetryRedaction
+      );
+      pipelineBudget.record(synthesisResult.metrics);
+      const synthBudgetBlocked = pipelineBudget.checkBlocked(budgetCheckCtx());
+      if (synthBudgetBlocked) {
+        emitWorkflowLifecycleEvent(
+          "WORKFLOW_END",
+          {
+            workflow_id: workflowId,
+            duration_ms: Date.now() - workflowStart,
+            status: "blocked",
+          },
+          telemetryRedaction
+        );
+        return synthBudgetBlocked;
+      }
 
       const citations = retrievalContext?.citations?.length
         ? retrievalContext.citations.map((c) => ({
@@ -491,21 +601,17 @@ export function createCodingAgentPipeline(options: CreateCodingAgentPipelineOpti
         artifact_kind: a.artifact_kind,
       }));
 
-      const synthMetrics = synthesisResult.metrics ?? {};
-      const execTokens = autonomousMode
-        ? accumulatedExecTokens
-        : (executionResult?.metrics?.tokens_used ?? 0);
-      const execCost = autonomousMode
-        ? accumulatedExecCost
-        : (executionResult?.metrics?.cost_estimate_usd ?? 0);
-      const tokensIn = execTokens + (synthMetrics.tokens_used ?? 0);
-      const costUsd = execCost + (synthMetrics.cost_estimate_usd ?? 0);
+      const { tokens_in: tokensIn, cost_usd_est: costUsd } = pipelineBudget.totals();
 
-      emitWorkflowEvent("WORKFLOW_END", {
-        workflow_id: workflowId,
-        duration_ms: Date.now() - workflowStart,
-        status: "ok",
-      });
+      emitWorkflowLifecycleEvent(
+        "WORKFLOW_END",
+        {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "ok",
+        },
+        telemetryRedaction
+      );
 
       return {
         request_id: requestId,

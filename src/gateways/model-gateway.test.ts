@@ -1,6 +1,9 @@
 import type { IModelGateway } from "./types.js";
 import { jest } from "@jest/globals";
+import { ModelGatewayProductionError } from "../config/assert-production-model-gateway.js";
 import {
+  classifyModelProviderFailure,
+  createGatewayTimeoutError,
   createProviderBackedModelGateway,
   isRetryableModelProviderHttpStatus,
   ModelGatewayError,
@@ -24,6 +27,25 @@ describe("Model gateway routing", () => {
       { provider: "fallback", model: "fallback" }
     );
     expect(route).toEqual({ provider: "p-user", model: "m-user" });
+  });
+
+  it("blocks synthetic providers when runtime_env is production (WANT-023)", () => {
+    expect(() =>
+      createProviderBackedModelGateway(
+        {
+          timeoutMs: 1_000,
+          maxRetries: 0,
+          defaultModel: "gpt-4o-mini",
+          default_capability: "chat",
+          runtime_env: "production",
+          providers: [{ id: "framed", kind: "framed_echo", default_model: "framed-default" }],
+          registry: {
+            chat: { default: { provider: "framed", model: "framed-default" } },
+          },
+        },
+        { capability: "chat" }
+      )
+    ).toThrow(ModelGatewayProductionError);
   });
 
   it("uses provider-backed gateway and selected registry model", async () => {
@@ -89,6 +111,28 @@ describe("withTimeoutAndRetry", () => {
     expect(completeMock).toHaveBeenCalledTimes(2);
   });
 
+  it("does not retry provider invalid_api_key classified as AUTH_INVALID (WANT-026)", async () => {
+    const failure = classifyModelProviderFailure(
+      401,
+      JSON.stringify({ error: { type: "invalid_request_error", code: "invalid_api_key" } })
+    );
+    const completeMock = jest
+      .fn<Promise<unknown>, [unknown]>()
+      .mockRejectedValue(
+        new ModelGatewayError("bad key", failure.code, failure.retryable)
+      );
+    const delegate: IModelGateway = {
+      complete: completeMock as unknown as IModelGateway["complete"],
+    };
+    const gateway = withTimeoutAndRetry(delegate, { maxRetries: 3, timeoutMs: 1_000 });
+
+    await expect(gateway.complete({ prompt: "x" })).rejects.toMatchObject<ModelGatewayError>({
+      code: "AUTH_INVALID",
+      retryable: false,
+    });
+    expect(completeMock).toHaveBeenCalledTimes(1);
+  });
+
   it("does not retry non-retryable failures", async () => {
     const completeMock = jest
       .fn<Promise<unknown>, [unknown]>()
@@ -103,6 +147,22 @@ describe("withTimeoutAndRetry", () => {
       retryable: false,
     });
     expect(completeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps gateway timeout to MODEL_FAILURE via GatewayTimeoutError (WANT-027)", async () => {
+    const completeMock = jest
+      .fn<Promise<unknown>, [unknown]>()
+      .mockRejectedValue(createGatewayTimeoutError("model"));
+    const delegate: IModelGateway = {
+      complete: completeMock as unknown as IModelGateway["complete"],
+    };
+    const gateway = withTimeoutAndRetry(delegate, { maxRetries: 0, timeoutMs: 1_000 });
+
+    await expect(gateway.complete({ prompt: "x" })).rejects.toMatchObject<ModelGatewayError>({
+      code: "MODEL_FAILURE",
+      retryable: true,
+      message: "Model gateway timeout",
+    });
   });
 
   it("retries when the race hits the gateway timeout then delegate succeeds", async () => {
@@ -160,5 +220,25 @@ describe("withTimeoutAndRetry", () => {
     await expect(failGateway.complete({ prompt: "x" })).rejects.toBeInstanceOf(ModelGatewayError);
     expect(clearSpy).toHaveBeenCalled();
     clearSpy.mockRestore();
+  });
+
+  it("leaves no pending timers on success path (PR-020)", async () => {
+    jest.useFakeTimers();
+    try {
+      const delegate: IModelGateway = {
+        complete: jest.fn().mockResolvedValue({
+          text: "ok",
+          tokens_in: 1,
+          tokens_out: 1,
+          model: "m1",
+        }),
+      };
+      const gateway = withTimeoutAndRetry(delegate, { maxRetries: 0, timeoutMs: 1_000 });
+      const result = await gateway.complete({ prompt: "x" });
+      expect(result.text).toBe("ok");
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

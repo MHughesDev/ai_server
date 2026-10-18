@@ -34,10 +34,14 @@ describe("production preflight", () => {
     process.env.INGRESS_RATE_LIMIT_MAX_REQUESTS = "100";
     process.env.INGRESS_RATE_LIMIT_WINDOW_MS = "60000";
     process.env.MAX_CONNECTIONS = "1000";
+    process.env.MAX_CONNECTIONS_PER_IP = "100";
     process.env.MAX_CONCURRENT_REQUESTS = "100";
+    process.env.MAX_REQUEST_QUEUE_DEPTH = "50";
     process.env.MAX_BODY_BYTES = "1000000";
+    process.env.SHUTDOWN_DRAIN_TIMEOUT_MS = "30000";
     process.env.REQUEST_PROCESSING_TIMEOUT_MS = "60000";
     process.env.MEMORY_BACKEND = "vector";
+    process.env.REDIS_URL = "redis://redis:6379";
     process.env.OBSERVABILITY_TRACE_SAMPLE_RATE = "0.1";
     process.env.AUTH_IDP_REGISTRY_JSON = JSON.stringify([
       {
@@ -76,6 +80,12 @@ describe("production preflight", () => {
         },
       },
     });
+    process.env.SECRETS_BACKEND = "env";
+    process.env.SCOPED_SECRETS_JSON = JSON.stringify({ api_key: "preflight-secret" });
+    process.env.ROLLOUT_CANARY_SIGNOFF = "true";
+    process.env.AUDIT_LOG_PATH = "/var/log/ai-server/audit.jsonl";
+    process.env.OBSERVABILITY_EVENT_SINK_PATH = "/var/log/ai-server/events.ndjson";
+    process.env.OBSERVABILITY_REDACTION_LEVEL = "minimal";
 
     const config = loadConfigFromEnv();
     const report = await runProductionPreflight(config);

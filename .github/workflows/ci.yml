@@ -42,3 +42,96 @@ jobs:
 
       - name: Startup smoke
         run: npm run build && node dist/bootstrap/index.js
+
+  release-gates:
+    name: Release gates (PR-030)
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Validate deployment manifests
+        run: npm run validate:manifests
+
+      - name: Build signed release artifact manifest
+        env:
+          RELEASE_ID: ci-${{ github.sha }}
+          BUILD_ID: ${{ github.run_id }}
+          RELEASE_SIGNING_KEY: ${{ github.sha }}-${{ github.run_id }}
+        run: npm run release:artifacts
+
+      - name: Upload release manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: artifacts/release-manifest.json
+          retention-days: 30
+
+      - name: Pre-release smoke
+        run: npm run smoke:pre-release
+
+      - name: Rollback drill (kill-switch MTTR)
+        env:
+          ROLLBACK_DRILL_MAX_MTTR_MS: "30000"
+          ROLLBACK_DRILL_EVIDENCE_PATH: artifacts/rollback-drill-evidence.json
+        run: npm test -- --runInBand --testPathPattern=rollback-drill.integration --testNamePattern="measures kill-switch MTTR"
+
+      - name: Upload rollback drill evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-drill-evidence
+          path: artifacts/rollback-drill-evidence.json
+          retention-days: 90
+
+      - name: Incident simulation drills (provider, policy, budget)
+        env:
+          INCIDENT_DRILL_EVIDENCE_PATH: artifacts/incident-drill-evidence.json
+        run: npm test -- --runInBand --testPathPattern=incident-drills.integration
+
+      - name: Upload incident drill evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: incident-drill-evidence
+          path: artifacts/incident-drill-evidence.json
+          retention-days: 90
+
+      - name: Assemble go/no-go evidence package
+        env:
+          GO_NO_GO_VERIFY_PASSED: "true"
+          RELEASE_ID: ci-${{ github.sha }}
+          BUILD_ID: ${{ github.run_id }}
+          GO_NO_GO_EVIDENCE_PACKAGE_PATH: artifacts/go-no-go-evidence-package.json
+        run: npm run go-no-go:package
+
+      - name: Upload go/no-go evidence package
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-no-go-evidence-package
+          path: artifacts/go-no-go-evidence-package.json
+          retention-days: 365
+
+      - name: Record L2-99 harness readiness decision
+        env:
+          HARNESS_READINESS_DECISION_PATH: artifacts/harness-readiness-decision.json
+          RELEASE_ID: ci-${{ github.sha }}
+          BUILD_ID: ${{ github.run_id }}
+        run: npm run harness-readiness:record
+
+      - name: Upload harness readiness decision
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-readiness-decision
+          path: artifacts/harness-readiness-decision.json
+          retention-days: 365

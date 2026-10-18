@@ -17,7 +17,9 @@ Treat architecture Section 18 as the release gate baseline; use the gaps report 
 
 1. **Artifacts:** Ensure CI/CD has produced signed, traceable artifacts for the release. Version and build identity must be set (`RELEASE_ID` and/or `BUILD_ID` in deployment env).
 2. **Config:** Feature flags and rollout gate:
-   - `PLATFORM_PRODUCTION_ROLLOUT_ENABLED=true` only after production readiness gate is passed.
+   - Run `GET /v1/preflight` (operational bearer) and confirm **pass** before promotion.
+   - Set **`ROLLOUT_CANARY_SIGNOFF=true`** only after canary analysis meets thresholds in **Canary analysis** below.
+   - Then set **`PLATFORM_PRODUCTION_ROLLOUT_ENABLED=true`** (bootstrap fail-fast if signoff is missing).
    - See `docs/SPEC/20_Config_and_FeatureFlags.md` for all flags.
 3. **Health gates:** Pre-deploy run `GET /healthz` and `GET /readyz` against current staging; confirm `GET /v1/version` returns expected `version`, `release_id`, `build_id`, and `env`.
 
@@ -35,11 +37,25 @@ Treat architecture Section 18 as the release gate baseline; use the gaps report 
 
 ---
 
+## Canary cohorts (PR-031)
+
+Progressive rollout uses **cohorts** defined in `src/rollout/cohorts.ts` and loaded via `ROLLOUT_POLICY_JSON` or defaults:
+
+| Stage | Cohort id | Typical traffic | Assignment |
+|-------|-----------|-----------------|------------|
+| Internal | `internal` | 100% of matched orgs | `org_id` in `internal`, `ops` |
+| Low risk | `low_risk` | 10% of remaining tenants | Percent bucket (`ROLLOUT_ACTIVE_CANARY_COHORT=low_risk`) |
+| Broad | `broad` | 100% | Final promotion after sign-off |
+
+- Set **`ROLLOUT_ACTIVE_CANARY_COHORT`** to the cohort receiving new-version traffic during a canary window.
+- **`GET /v1/version`** returns `rollout.cohorts` and `rollout.active_canary_cohort` for operators.
+- **`GET /v1/preflight`** includes `rollout.cohorts`, `rollout.rollback_mttr_slo`, and `rollout.rollback_allowed`.
+
 ## Canary analysis
 
 ### Success/failure thresholds (L2-08)
 
-Configured via rollout policy. **Implementation:** `src/rollout/policy.ts` — `parseRolloutPolicy()` reads canary thresholds (`max_error_rate_promotion`, `abort_error_rate`, `max_p95_latency_ratio`, `observation_window_minutes`), `rollback_allowed`. Env or config overlay as per L2-08 Phase 1. See `docs/PLANS/implementation/L2-08_Rollout-and-Operational-Readiness-Implementation.md`.
+Configured via rollout policy. **Implementation:** `src/rollout/policy.ts` — `parseRolloutPolicy()` / `loadRolloutPolicyFromEnv()` read canary thresholds (`max_error_rate_promotion`, `abort_error_rate`, `max_p95_latency_ratio`, `observation_window_minutes`), cohorts, `max_rollback_mttr_ms`, and `rollback_allowed`. Use `evaluateCanaryDecision()` for promote/abort/observe from observed metrics. See `docs/PLANS/implementation/L2-08_Rollout-and-Operational-Readiness-Implementation.md`.
 
 | Criterion | Default | Meaning |
 |-----------|--------|---------|
@@ -65,15 +81,17 @@ Configured via rollout policy. **Implementation:** `src/rollout/policy.ts` — `
 
 ### Rollback steps
 
-1. **Kill switch / gate:** Set `PLATFORM_PRODUCTION_ROLLOUT_ENABLED=false` (or equivalent) to stop new production traffic if the rollout gate is used to control traffic.
+1. **Kill switch / gate:** Set `PLATFORM_PRODUCTION_ROLLOUT_ENABLED=false` and restart instances (or redeploy config). Verified behavior: **`POST /token/exchange`**, **`POST /v1/query`**, and **`POST /v1/query/async`** return **503** `POLICY_BLOCKED` in production (`src/server/rollout-kill-switch.integration.test.ts`).
 2. **Revert to last known good release:** Deploy the previous stable artifact (same process as release; use last signed release_id/build_id).
 3. **Verify:** `GET /healthz`, `GET /readyz`, `GET /v1/version` on reverted instances; confirm metrics and logs show recovery.
 4. **Incident protocol:** Open incident, notify on-call, and run postmortem per **Incident workflow** in `docs/SPEC/22_Runbooks_and_Operations.md`.
 
-### Recovery time
+### Recovery time (MTTR evidence)
 
-- Target: Rollback drill recovery time within the maximum recovery threshold defined for your environment (see L2-08 Phase 1 exit criteria).
-- If rollback exceeds threshold in a drill, block production rollout until remediation (procedure, automation, or tooling).
+- **SLO:** `max_rollback_mttr_ms` in rollout policy (default **120000** ms). Override via `ROLLOUT_POLICY_JSON` or `ROLLBACK_DRILL_MAX_MTTR_MS` for drills.
+- **Drill:** `npm run drill:rollback` — measures kill-switch MTTR (`PLATFORM_PRODUCTION_ROLLOUT_ENABLED=false`) and writes **`artifacts/rollback-drill-evidence.json`** (`mttr_ms`, `passed`, `steps`).
+- **CI:** GitHub Actions `release-gates` job runs the drill and uploads evidence as an artifact.
+- If rollback drill **fails** (`passed: false`), block production rollout until remediation (procedure, automation, or tooling).
 
 ---
 

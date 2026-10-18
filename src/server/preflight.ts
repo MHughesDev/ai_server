@@ -1,5 +1,15 @@
 import type { Config } from "../config/schema.js";
 import { resolveFeatureFlagEnabled } from "../config/feature-flags.js";
+import { hasDurableTenantBudgetBackend } from "../controlplane/tenant-budget.js";
+import {
+  isToolExecutionEnvFlagEnabled,
+  isToolExecutionSecurityReviewSignoffAcknowledged,
+} from "../config/assert-production-tool-execution.js";
+import {
+  isRolloutCanarySignoffAcknowledged,
+  loadRolloutPolicyFromEnv,
+} from "../rollout/policy.js";
+import { resolveTelemetryRedactionLevel } from "../observability/redact.js";
 import { checkOperationalDependenciesAsync } from "./dependencies.js";
 
 export type PreflightStatus = "pass" | "fail" | "warn";
@@ -93,8 +103,13 @@ export async function runProductionPreflight(config: Config): Promise<PreflightR
   });
   add({
     id: "ops.audit_log_path",
-    status: config.auditLogPath ? "pass" : "warn",
-    message: "Audit log path uses persistent storage",
+    status: config.auditLogPath?.trim() ? "pass" : "fail",
+    message: "AUDIT_LOG_PATH configured for persistent audit storage",
+  });
+  add({
+    id: "ops.event_sink_path",
+    status: config.observabilityEventSinkPath?.trim() ? "pass" : "fail",
+    message: "OBSERVABILITY_EVENT_SINK_PATH configured for persistent telemetry",
   });
   add({
     id: "providers.production",
@@ -115,15 +130,83 @@ export async function runProductionPreflight(config: Config): Promise<PreflightR
     status: hasModelCostTracking(config) ? "pass" : "warn",
     message: "Model provider cost tracking fields are configured",
   });
+  const rolloutEnabled = resolveFeatureFlagEnabled(
+    "platform_production_rollout_enabled",
+    config
+  );
   add({
     id: "flags.production_rollout",
-    status: resolveFeatureFlagEnabled("platform_production_rollout_enabled", config) ? "pass" : "fail",
+    status: rolloutEnabled ? "pass" : "fail",
     message: "PLATFORM_PRODUCTION_ROLLOUT_ENABLED is enabled",
+  });
+  add({
+    id: "rollout.canary_signoff",
+    status: !rolloutEnabled || isRolloutCanarySignoffAcknowledged() ? "pass" : "fail",
+    message: "ROLLOUT_CANARY_SIGNOFF=true when production rollout is enabled",
+  });
+  const rolloutPolicy = loadRolloutPolicyFromEnv();
+  add({
+    id: "rollout.cohorts",
+    status: rolloutPolicy.cohorts.length >= 1 ? "pass" : "fail",
+    message: `Canary cohorts configured (${rolloutPolicy.cohorts.length})`,
+    detail: {
+      cohort_ids: rolloutPolicy.cohorts.map((c) => c.id),
+      active_canary_cohort: rolloutPolicy.active_canary_cohort,
+    },
+  });
+  add({
+    id: "rollout.rollback_mttr_slo",
+    status: rolloutPolicy.max_rollback_mttr_ms > 0 ? "pass" : "fail",
+    message: `Rollback MTTR SLO: ${rolloutPolicy.max_rollback_mttr_ms}ms`,
+  });
+  add({
+    id: "rollout.rollback_allowed",
+    status: rolloutPolicy.rollback_allowed ? "pass" : "fail",
+    message: rolloutPolicy.rollback_allowed
+      ? "Rollback allowed by rollout policy"
+      : "Rollback disabled in rollout policy (freeze)",
   });
   add({
     id: "flags.security_controls",
     status: resolveFeatureFlagEnabled("security_hard_controls_enabled", config) ? "pass" : "fail",
     message: "SECURITY_HARD_CONTROLS_ENABLED is enabled",
+  });
+  const toolExecutionEnabled = isToolExecutionEnvFlagEnabled();
+  add({
+    id: "tools.security_review_signoff",
+    status:
+      !toolExecutionEnabled || isToolExecutionSecurityReviewSignoffAcknowledged()
+        ? "pass"
+        : "fail",
+    message:
+      "TOOL_EXECUTION_SECURITY_REVIEW_SIGNOFF=true when TOOL_EXECUTION_ENABLED=true",
+  });
+  add({
+    id: "tools.filesystem_root",
+    status:
+      !toolExecutionEnabled || !!process.env.TOOL_FILESYSTEM_ROOT?.trim()
+        ? "pass"
+        : "fail",
+    message: "TOOL_FILESYSTEM_ROOT set when executable tools are enabled",
+  });
+  add({
+    id: "observability.redaction_active",
+    status:
+      resolveFeatureFlagEnabled("observability_required_events_v1", config) &&
+      resolveTelemetryRedactionLevel() !== "none"
+        ? "pass"
+        : "fail",
+    message: "Telemetry redaction enabled (OBSERVABILITY_REDACTION_LEVEL not none)",
+    detail: { level: resolveTelemetryRedactionLevel() },
+  });
+  add({
+    id: "security.secrets_backend",
+    status:
+      config.secrets.backend !== "stub"
+        ? "pass"
+        : "fail",
+    message: "Scoped secrets use a production backend (not stub)",
+    detail: { backend: config.secrets.backend },
   });
   add({
     id: "flags.cost_caps",
@@ -142,12 +225,24 @@ export async function runProductionPreflight(config: Config): Promise<PreflightR
   add({
     id: "limits.connection_controls",
     status:
-      !!process.env.MAX_CONNECTIONS &&
-      !!process.env.MAX_CONCURRENT_REQUESTS &&
-      !!process.env.MAX_BODY_BYTES
+      !!process.env.MAX_CONNECTIONS?.trim() &&
+      !!process.env.MAX_CONNECTIONS_PER_IP?.trim() &&
+      !!process.env.MAX_CONCURRENT_REQUESTS?.trim() &&
+      !!process.env.MAX_REQUEST_QUEUE_DEPTH?.trim() &&
+      !!process.env.MAX_BODY_BYTES?.trim()
         ? "pass"
-        : "warn",
-    message: "Connection and body resource limits are explicitly configured",
+        : "fail",
+    message:
+      "Connection, concurrency queue, and body limits are explicitly configured",
+  });
+  add({
+    id: "shutdown.drain_timeout",
+    status: (() => {
+      const ms = parseInt(process.env.SHUTDOWN_DRAIN_TIMEOUT_MS ?? "0", 10);
+      return Number.isInteger(ms) && ms > 0 ? "pass" : "fail";
+    })(),
+    message: "SHUTDOWN_DRAIN_TIMEOUT_MS configured for SIGTERM/SIGINT draining",
+    detail: { drain_timeout_ms: process.env.SHUTDOWN_DRAIN_TIMEOUT_MS ?? null },
   });
   add({
     id: "timeouts.request_processing",
@@ -155,12 +250,23 @@ export async function runProductionPreflight(config: Config): Promise<PreflightR
     message: "Request processing timeout is configured",
   });
   add({
+    id: "budget.tenant_shared_backend",
+    status: hasDurableTenantBudgetBackend() ? "pass" : "fail",
+    message: "Tenant budget uses shared Redis or Postgres backend",
+  });
+  add({
     id: "memory.persistent_backend",
     status:
-      config.memory.backend === "vector" || !!process.env.REDIS_URL || !!process.env.MEMORY_VECTOR_STORE_PATH
+      config.memory.backend === "vector" &&
+      (!!process.env.REDIS_URL?.trim() || !!process.env.CHROMA_URL?.trim())
         ? "pass"
-        : "warn",
-    message: "Persistent/vector memory backend configured",
+        : "fail",
+    message: "MEMORY_BACKEND=vector with REDIS_URL or CHROMA_URL for persistent memory",
+    detail: {
+      backend: config.memory.backend,
+      redis: !!process.env.REDIS_URL?.trim(),
+      chroma: !!process.env.CHROMA_URL?.trim(),
+    },
   });
 
   const dependencies = await checkOperationalDependenciesAsync(config);

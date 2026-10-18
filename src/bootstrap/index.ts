@@ -5,12 +5,23 @@
 
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertProductionAuth } from "../config/assert-production-auth.js";
+import { assertProductionModelGateway } from "../config/assert-production-model-gateway.js";
+import { assertProductionSecretsBackend } from "../config/assert-production-secrets-backend.js";
+import { assertProductionMemory } from "../config/assert-production-memory.js";
+import { assertProductionTenantBudget } from "../config/assert-production-tenant-budget.js";
+import { assertProductionPersistentSinks } from "../config/assert-production-persistent-sinks.js";
+import { assertProductionTelemetryRedaction } from "../config/assert-production-telemetry-redaction.js";
+import { assertProductionToolExecution } from "../config/assert-production-tool-execution.js";
+import { assertProductionConnectionLimits } from "../config/assert-production-connection-limits.js";
+import { assertProductionGracefulShutdown } from "../config/assert-production-graceful-shutdown.js";
 import { loadConfigFromEnv, type Config } from "../config/index.js";
 import { assertProductionSinkPathsWritable } from "../config/sink-paths.js";
 import { CONTRACT_VERSION } from "../contracts/index.js";
 import { safeLogError } from "../observability/redact.js";
 import {
   assertProductionReleaseMetadataWhenRollout,
+  assertProductionRolloutCanarySignoff,
   validateReleaseConfig,
 } from "../rollout/policy.js";
 import { createJobQueueService, type JobQueueService } from "../queue/job-queue.js";
@@ -20,6 +31,10 @@ import {
   resetFeatureFlags,
   resolveFeatureFlagEnabled,
 } from "../config/feature-flags.js";
+import {
+  initializeSecretsBackend,
+  resetSecretsBackendForTest,
+} from "../security/secrets-backend.js";
 
 let config: Config | null = null;
 let jobQueue: JobQueueService | null = null;
@@ -32,37 +47,7 @@ function assertProductionReadiness(cfg: Config): void {
     return;
   }
 
-  const secret = cfg.auth.ai_jwt_secret?.trim() ?? "";
-  if (secret.length < 32 || secret === "dev-ai-jwt-secret") {
-    throw new Error(
-      "Production rollout requires AUTH_AI_JWT_SECRET with a strong 32+ char value"
-    );
-  }
-  if (!cfg.requireAuthHeader) {
-    throw new Error(
-      "Production rollout requires REQUIRE_AUTH_HEADER=true"
-    );
-  }
-  const hasDefaultIdp = cfg.auth.idp_registry.some(
-    (entry) =>
-      entry.issuer === "https://idp.local/default" ||
-      entry.jwt_secret === "dev-external-idp-secret"
-  );
-  if (hasDefaultIdp) {
-    throw new Error(
-      "Production rollout cannot use default test IdP entries"
-    );
-  }
-  const hasDefaultApp = cfg.auth.app_registry.some(
-    (entry) =>
-      entry.client_id === "app-client" ||
-      entry.client_secret === "app-secret"
-  );
-  if (hasDefaultApp) {
-    throw new Error(
-      "Production rollout cannot use default test app registry entries"
-    );
-  }
+  assertProductionAuth(cfg);
   const corsOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? "").trim();
   if (!corsOrigins || corsOrigins === "*") {
     throw new Error(
@@ -88,22 +73,35 @@ function assertProductionReadiness(cfg: Config): void {
 export function bootstrap(): Config {
   if (config) return config;
   config = loadConfigFromEnv();
+  initializeSecretsBackend(config.secrets.backend);
   assertProductionReadiness(config);
   if (config.env === "production" && !config.operationalBearerToken) {
     throw new Error(
       "OPERATIONAL_BEARER_TOKEN is required in production to protect operational endpoints"
     );
   }
-  if (config.env === "production") {
-    const hasRealModelProvider = config.model_gateway.providers.some(
-      (p) => p.kind === "openai_compatible"
+  assertProductionAuth(config);
+  assertProductionModelGateway(config);
+  if (config.env !== "production") {
+    const syntheticProviders = config.model_gateway.providers.filter(
+      (p) => p.kind === "stub" || p.kind === "framed_echo"
     );
-    if (!hasRealModelProvider) {
-      throw new Error(
-        "Production requires at least one model_gateway provider with kind openai_compatible (set MODEL_GATEWAY_PROVIDERS_JSON). Stub/framed_echo-only defaults are for dev/staging (WANT-023)."
+    if (syntheticProviders.length > 0) {
+      console.info(
+        "[bootstrap] model gateway: dev/staging synthetic providers",
+        syntheticProviders.map((p) => `${p.id}:${p.kind}`).join(", "),
+        "(WANT-023 — use openai_compatible in production)"
       );
     }
   }
+  assertProductionSecretsBackend(config);
+  assertProductionMemory(config);
+  assertProductionTenantBudget(config);
+  assertProductionPersistentSinks(config);
+  assertProductionTelemetryRedaction(config);
+  assertProductionToolExecution(config);
+  assertProductionConnectionLimits();
+  assertProductionGracefulShutdown();
   assertProductionSinkPathsWritable(config);
   if (
     config.env === "production" &&
@@ -128,6 +126,7 @@ export function bootstrap(): Config {
     console.warn("[bootstrap] release config:", releaseValidation.errors.join("; "));
   }
   assertProductionReleaseMetadataWhenRollout(config);
+  assertProductionRolloutCanarySignoff(config);
   // Gap 3A: Initialize async job queue if configured
   if (process.env.QUEUE_WORKERS_COUNT) {
     jobQueue = createJobQueueService(config, async (request) => {
@@ -174,6 +173,7 @@ export function getConfig(): Config {
 /** Test-only: clear config cache so next bootstrap() reloads from env. Use in isolation tests (e.g. L2-06 retrieval). */
 export function resetConfigForTest(): void {
   config = null;
+  resetSecretsBackendForTest();
   if (jobQueue) {
     void jobQueue.stop();
     jobQueue = null;

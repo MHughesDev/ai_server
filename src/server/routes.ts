@@ -29,6 +29,12 @@ import {
   detectAbuse,
 } from "./rate-limit.js";
 import { checkOperationalDependenciesAsync } from "./dependencies.js";
+import { loadConnectionLimitConfig } from "../config/connection-limits.js";
+import {
+  beginInFlightRequest,
+  endInFlightRequest,
+  isServerDraining,
+} from "./graceful-shutdown.js";
 import { RequestQueue, sendBackpressureResponse, handleCors } from "./transport.js";
 import { type JobQueueService, IdempotencyKeyConflictError } from "../queue/job-queue.js";
 import {
@@ -39,13 +45,20 @@ import type { JobStatus } from "../queue/types.js";
 import type { FeatureFlags } from "../config/schema.js";
 import type { FlagScope } from "../config/feature-flags.js";
 import { getFeatureFlagService, resolveFeatureFlagEnabled } from "../config/feature-flags.js";
+import {
+  getActiveCanaryCohortId,
+  isProductionRolloutTrafficBlocked,
+  loadRolloutPolicyFromEnv,
+  productionRolloutDisabledResponse,
+} from "../rollout/policy.js";
 import { runProductionPreflight } from "./preflight.js";
 import { redact } from "../observability/redact.js";
 
-// Global request queue for backpressure (Phase 7.1)
+// Global request queue for backpressure (PR-021)
+const connectionLimits = loadConnectionLimitConfig();
 const requestQueue = new RequestQueue({
-  maxConcurrent: parseInt(process.env.MAX_CONCURRENT_REQUESTS ?? "100", 10),
-  maxQueueDepth: parseInt(process.env.MAX_REQUEST_QUEUE_DEPTH ?? "50", 10),
+  maxConcurrent: connectionLimits.maxConcurrentRequests,
+  maxQueueDepth: connectionLimits.maxRequestQueueDepth,
 });
 
 // Gap 3A: Async job queue service (initialized by bootstrap)
@@ -115,9 +128,28 @@ export async function handleRequest(
   });
   if (corsHandled) return;
 
+  if (isServerDraining()) {
+    res.writeHead(503, {
+      "Content-Type": "application/json",
+      "Retry-After": "30",
+    });
+    res.end(JSON.stringify({ error: "Server is shutting down" }));
+    return;
+  }
+
+  if (!beginInFlightRequest()) {
+    res.writeHead(503, {
+      "Content-Type": "application/json",
+      "Retry-After": "30",
+    });
+    res.end(JSON.stringify({ error: "Server is shutting down" }));
+    return;
+  }
+
   // L2-06 Phase 7.1: Request queue / backpressure
   const queueRelease = await requestQueue.acquire();
   if (!queueRelease) {
+    endInFlightRequest();
     sendBackpressureResponse(res, 10);
     return;
   }
@@ -126,6 +158,7 @@ export async function handleRequest(
     await processRequest(req, res);
   } finally {
     queueRelease();
+    endInFlightRequest();
   }
 }
 
@@ -230,6 +263,18 @@ async function processRequest(
         if (config.release?.release_id) payload.release_id = config.release.release_id;
         if (config.release?.build_id) payload.build_id = config.release.build_id;
         if (config.env) payload.env = config.env;
+        const rolloutPolicy = loadRolloutPolicyFromEnv();
+        payload.rollout = {
+          active_canary_cohort: getActiveCanaryCohortId(rolloutPolicy),
+          cohorts: rolloutPolicy.cohorts.map((c) => ({
+            id: c.id,
+            stage: c.stage,
+            traffic_percent: c.traffic_percent,
+          })),
+          canary: rolloutPolicy.canary,
+          max_rollback_mttr_ms: rolloutPolicy.max_rollback_mttr_ms,
+          rollback_allowed: rolloutPolicy.rollback_allowed,
+        };
         return payload;
       })
     );
@@ -252,12 +297,8 @@ async function processRequest(
   }
 
   if (method === "POST" && path === "/token/exchange") {
-    const rolloutEnabled = isFeatureFlagEnabled("platform_production_rollout_enabled", config);
-    if (config.env === "production" && !rolloutEnabled) {
-      sendJson(res, 503, {
-        status: "error",
-        error: { code: "POLICY_BLOCKED", message: "Platform rollout is currently disabled" },
-      });
+    if (isProductionRolloutTrafficBlocked(config)) {
+      sendJson(res, 503, productionRolloutDisabledResponse());
       return;
     }
     try {
@@ -317,12 +358,8 @@ async function processRequest(
 
   // Gap 3A: Async job submission endpoint
   if (method === "POST" && path === "/v1/query/async") {
-    const rolloutEnabled = isFeatureFlagEnabled("platform_production_rollout_enabled", config);
-    if (config.env === "production" && !rolloutEnabled) {
-      sendJson(res, 503, {
-        status: "error",
-        error: { code: "POLICY_BLOCKED", message: "Platform rollout is currently disabled" },
-      });
+    if (isProductionRolloutTrafficBlocked(config)) {
+      sendJson(res, 503, productionRolloutDisabledResponse());
       return;
     }
     if (!jobQueueService) {
@@ -709,15 +746,11 @@ async function processRequest(
   }
 
   if (method === "POST" && path === "/v1/query") {
-    const rolloutEnabled = isFeatureFlagEnabled("platform_production_rollout_enabled", config);
-    if (config.env === "production" && !rolloutEnabled) {
-      sendJson(res, 503, {
-        status: "error",
-        error: { code: "POLICY_BLOCKED", message: "Platform rollout is currently disabled" },
-      });
+    if (isProductionRolloutTrafficBlocked(config)) {
+      sendJson(res, 503, productionRolloutDisabledResponse());
       return;
     }
-    // PRODUCTION: Add per-request timeout (e.g. from plan.budgets.deadline_ms) so slow pipelines don't hold connections indefinitely.
+    // Per-request processing cap; plan.budgets.deadline_ms is enforced in query-handler and each pipeline hop (PR-023).
     if (!isFeatureFlagEnabled("runtime_mvp_query_chat_enabled", config)) {
       sendJson(res, 404, {
         status: "error",
@@ -778,13 +811,15 @@ async function processRequest(
       if (abuseResult.detected) {
         console.warn(
           "[rate-limit] Abuse detected:",
-          redact(
-            {
-              org_id: ingressResult.callerContext.orgId,
-              app_id: ingressResult.callerContext.appId,
-              patterns: abuseResult.patterns,
-            },
-            "none"
+          JSON.stringify(
+            redact(
+              {
+                org_id: ingressResult.callerContext.orgId,
+                app_id: ingressResult.callerContext.appId,
+                patterns: abuseResult.patterns,
+              },
+              "minimal"
+            )
           )
         );
         // Log but don't block - can be enhanced to block if needed

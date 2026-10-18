@@ -26,6 +26,8 @@ spec:
         prometheus.io/port: "3000"
         prometheus.io/path: "/metrics"
     spec:
+      # PR-022: must exceed SHUTDOWN_DRAIN_TIMEOUT_MS (30s) + sink flush buffer
+      terminationGracePeriodSeconds: 45
       serviceAccountName: ai-server
       securityContext:
         runAsUser: 1001
@@ -50,6 +52,16 @@ spec:
           env:
             - name: NODE_ENV
               value: "production"
+            - name: SECRETS_BACKEND
+              value: "env"
+            - name: RELEASE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['app.kubernetes.io/version']
+            - name: BUILD_ID
+              value: "set-at-deploy-time"
+            - name: MEMORY_BACKEND
+              value: "vector"
             - name: REDIS_URL
               value: "redis://redis.ai-server.svc.cluster.local:6379"
           resources:

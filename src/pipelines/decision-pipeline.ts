@@ -16,6 +16,13 @@ import { createSynthesisEngine } from "../engines/synthesis_engine.js";
 import { getTraceContext } from "../observability/context.js";
 import { getObservability } from "../observability/index.js";
 import { randomUUID } from "node:crypto";
+import { RequestDeadlineExceededError } from "../utils/async-deadline.js";
+import { createPipelineBudgetAccumulator } from "../governance/pipeline-budget.js";
+import {
+  buildDeadlineExceededEnvelope,
+  checkDeadlineBlocked,
+  resolvePipelineDeadline,
+} from "../utils/pipeline-deadline.js";
 
 function emitEngineEvent(
   eventType: "ENGINE_START" | "ENGINE_END",
@@ -86,6 +93,12 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       const traceId = ctx?.trace_id;
       const workflowId = plan.pipeline_type;
       const workflowStart = Date.now();
+      const deadline = resolvePipelineDeadline(
+        plan.budgets?.deadline_ms,
+        input.request_started_at_ms,
+        workflowStart
+      );
+      const deadlineMs = deadline.planDeadlineMs;
       const maxTokens = plan.budgets?.token_budget ?? 2048;
       const query = canonical.text || "(no input)";
       const prompt = `List and briefly describe 2–3 options for: ${query}. Then recommend one with a short justification.`;
@@ -104,6 +117,29 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       };
       const budgets = { token_budget: maxTokens };
       const metadata = { trace_id: traceId, contract_version: "v1" };
+      const budget = createPipelineBudgetAccumulator(plan.budgets);
+      const budgetCtx = {
+        requestId,
+        pipelineId: plan.pipeline_type,
+        workflowStart,
+        toolCalls: 0,
+      };
+      const deadlineCtx = () => ({
+        requestId,
+        pipelineType: plan.pipeline_type,
+        tokensIn: budget.accumulatedTokens,
+        costUsdEst: budget.accumulatedCostUsd,
+      });
+
+      const preExecDeadline = checkDeadlineBlocked(deadline, deadlineCtx());
+      if (preExecDeadline) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "error",
+        });
+        return preExecDeadline;
+      }
 
       // Step 1: Execution (generate options)
       const execInvId = randomUUID();
@@ -124,7 +160,20 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       };
       emitEngineEvent("ENGINE_START", { engine_type: "execution", invocation_id: execInvId });
       const execStart = Date.now();
-      const executionResult = await executionEngine.invoke(execInv);
+      let executionResult;
+      try {
+        executionResult = await deadline.run(() => executionEngine.invoke(execInv));
+      } catch (err) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+          });
+        }
+        throw err;
+      }
       const execDuration = Date.now() - execStart;
       emitEngineEvent("ENGINE_END", {
         engine_type: "execution",
@@ -133,6 +182,16 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
         cost_estimate_usd: executionResult.metrics?.cost_estimate_usd,
         tokens_used: executionResult.metrics?.tokens_used,
       });
+      budget.record(executionResult.metrics);
+      const execBlocked = budget.checkBlocked(budgetCtx);
+      if (execBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "blocked",
+        });
+        return execBlocked;
+      }
 
       if (executionResult.status !== "success") {
         emitWorkflowEvent("WORKFLOW_END", {
@@ -164,6 +223,16 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       const execOutput = executionResult.result_artifacts[0] ?? textToArtifact(prompt, randomUUID());
       const execText = String((execOutput.content as { inline?: string })?.inline ?? "");
 
+      const preEvalDeadline = checkDeadlineBlocked(deadline, deadlineCtx());
+      if (preEvalDeadline) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "error",
+        });
+        return preEvalDeadline;
+      }
+
       // Step 2: Evaluation (score/rank)
       const evalInvId = randomUUID();
       const evalInv: EngineInvocation = {
@@ -182,18 +251,55 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       };
       emitEngineEvent("ENGINE_START", { engine_type: "evaluation", invocation_id: evalInvId });
       const evalStart = Date.now();
-      const evaluationResult = await evaluationEngine.invoke(evalInv);
+      let evaluationResult;
+      try {
+        evaluationResult = await deadline.run(() => evaluationEngine.invoke(evalInv));
+      } catch (err) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+            tokensIn: executionResult.metrics?.tokens_used ?? 0,
+            costUsdEst: executionResult.metrics?.cost_estimate_usd ?? 0,
+          });
+        }
+        throw err;
+      }
       const evalDuration = Date.now() - evalStart;
       emitEngineEvent("ENGINE_END", {
         engine_type: "evaluation",
         invocation_id: evalInvId,
         duration_ms: evalDuration,
+        cost_estimate_usd: evaluationResult.metrics?.cost_estimate_usd,
+        tokens_used: evaluationResult.metrics?.tokens_used,
       });
+      budget.record(evaluationResult.metrics);
+      const evalBlocked = budget.checkBlocked(budgetCtx);
+      if (evalBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "blocked",
+        });
+        return evalBlocked;
+      }
 
       const evalOutput =
         evaluationResult.status === "success" && evaluationResult.result_artifacts[0]
           ? evaluationResult.result_artifacts[0]
           : execOutput;
+
+      const preSynthDeadline = checkDeadlineBlocked(deadline, deadlineCtx());
+      if (preSynthDeadline) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "error",
+        });
+        return preSynthDeadline;
+      }
 
       // Step 3: Synthesis (decision memo)
       const synthInvId = randomUUID();
@@ -213,7 +319,22 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       };
       emitEngineEvent("ENGINE_START", { engine_type: "synthesis", invocation_id: synthInvId });
       const synthStart = Date.now();
-      const synthesisResult = await synthesisEngine.invoke(synthInv);
+      let synthesisResult;
+      try {
+        synthesisResult = await deadline.run(() => synthesisEngine.invoke(synthInv));
+      } catch (err) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+            tokensIn: executionResult.metrics?.tokens_used ?? 0,
+            costUsdEst: executionResult.metrics?.cost_estimate_usd ?? 0,
+          });
+        }
+        throw err;
+      }
       const synthDuration = Date.now() - synthStart;
       emitEngineEvent("ENGINE_END", {
         engine_type: "synthesis",
@@ -222,6 +343,16 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
         cost_estimate_usd: synthesisResult.metrics?.cost_estimate_usd,
         tokens_used: synthesisResult.metrics?.tokens_used,
       });
+      budget.record(synthesisResult.metrics);
+      const synthBlocked = budget.checkBlocked(budgetCtx);
+      if (synthBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "blocked",
+        });
+        return synthBlocked;
+      }
 
       const memoText =
         synthesisResult.status === "success" && synthesisResult.result_artifacts[0] != null
@@ -245,10 +376,7 @@ export function createDecisionPipeline(options: CreateDecisionPipelineOptions): 
       };
       const memoArtifactId = randomUUID();
 
-      const execMetrics = executionResult.metrics ?? {};
-      const synthMetrics = synthesisResult.metrics ?? {};
-      const tokensIn = (execMetrics.tokens_used ?? 0) + (synthMetrics.tokens_used ?? 0);
-      const costUsd = (execMetrics.cost_estimate_usd ?? 0) + (synthMetrics.cost_estimate_usd ?? 0);
+      const { tokens_in: tokensIn, cost_usd_est: costUsd } = budget.totals();
 
       emitWorkflowEvent("WORKFLOW_END", {
         workflow_id: workflowId,

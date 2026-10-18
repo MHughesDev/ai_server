@@ -32,7 +32,7 @@ Provide end-to-end traceability for governance decisions, workflow execution, co
 - Prometheus exposition when `Accept: text/plain` or `?format=prometheus`.
 
 ## Privacy and Redaction
-- Redaction level is policy-driven and applied before log/event/audit sink writes.
+- Redaction level is policy-driven and applied before log/event/audit sink writes. **Production (PR-013):** bootstrap requires **`OBSERVABILITY_REDACTION_LEVEL`** `minimal` or `full` (not `none`), **`OBSERVABILITY_REQUIRED_EVENTS_V1=true`**, and **`SECURITY_HARD_CONTROLS_ENABLED=true`**; emitter uses `createConfiguredTelemetryEmitter` (`telemetry-redaction.ts`).
 - Raw secrets are never emitted.
 
 ## Production Requirements
@@ -45,4 +45,4 @@ Provide end-to-end traceability for governance decisions, workflow execution, co
 **As-built (2026-03-24):**
 - **Metrics:** `src/observability/metrics.ts` caps counter series (`MAX_COUNTER_SERIES`), histogram series, and per-series samples; exposes drop counts as `ai_server_metrics_dropped_total{dimension=…}` in Prometheus text; optional `exportAndResetCounters()` for counter scrape+reset.
 - **Emitter capture:** `createEmitter` uses `maxCaptureSize` (default 1000) with FIFO eviction (`emitter.ts`).
-- **Event/audit file sinks:** async `appendFile` + bounded queues + rotation (`event-sink.ts`, `audit-logger.ts`). **Production:** `assertProductionSinkPathsWritable` in bootstrap when paths are set (`sink-paths.ts`). Optional **`AUDIT_LOG_FSYNC`** / **`OBSERVABILITY_EVENT_SINK_FSYNC`** → per-append `fsync` (`sync-file-to-disk.ts`). **Shutdown:** `SIGINT`/`SIGTERM` — drain audit file queue via **`shutdownPersistentAuditFileSink`**, then **`IEventSink.close()`** for the event file sink (`server/index.ts`).
+- **Event/audit file sinks:** async `appendFile` + bounded queues + size-based rotation (`event-sink.ts`, `audit-logger.ts`). **Production (PR-012):** bootstrap requires **`AUDIT_LOG_PATH`** and **`OBSERVABILITY_EVENT_SINK_PATH`** (`assert-production-persistent-sinks.ts`); parent dirs writable (`sink-paths.ts`). Rotation via **`AUDIT_LOG_MAX_FILE_BYTES`** / **`AUDIT_LOG_MAX_ROTATED_FILES`** and **`OBSERVABILITY_EVENT_SINK_*`** env vars (`file-sink-options.ts`, `wirePersistentSinksFromConfig`). Optional **`AUDIT_LOG_FSYNC`** / **`OBSERVABILITY_EVENT_SINK_FSYNC`** → per-append `fsync`. **Shutdown:** drain audit queue + event sink `close()` on `SIGINT`/`SIGTERM` (`server/index.ts`).

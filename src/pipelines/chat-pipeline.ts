@@ -17,10 +17,13 @@ import { getTraceContext } from "../observability/context.js";
 import { getObservability } from "../observability/index.js";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_MAX_CONTEXT_TOKENS } from "../utils/tokens.js";
+import { RequestDeadlineExceededError } from "../utils/async-deadline.js";
+import { createPipelineBudgetAccumulator } from "../governance/pipeline-budget.js";
 import {
-  RequestDeadlineExceededError,
-  withDeadline as raceWithDeadline,
-} from "../utils/async-deadline.js";
+  buildDeadlineExceededEnvelope,
+  checkDeadlineBlocked,
+  resolvePipelineDeadline,
+} from "../utils/pipeline-deadline.js";
 
 function emitEngineEvent(
   eventType: "ENGINE_START" | "ENGINE_END",
@@ -90,14 +93,25 @@ export function createChatPipeline(
     async run(input: PipelineInput): Promise<ResponseEnvelope> {
       const { canonical, plan, retrievalContext: inputRetrievalContext, caller } = input;
 
-      // L2-05 Phase 1: Per-request deadline enforcement from plan.budgets.deadline_ms
-      const deadlineMs = plan.budgets?.deadline_ms;
-      const pipelineStart = Date.now();
       const ctx = getTraceContext();
       const requestId = canonical.request_id;
       const traceId = ctx?.trace_id;
       const workflowId = plan.pipeline_type;
       const workflowStart = Date.now();
+      const deadline = resolvePipelineDeadline(
+        plan.budgets?.deadline_ms,
+        input.request_started_at_ms,
+        workflowStart
+      );
+      const deadlineMs = deadline.planDeadlineMs;
+      const deadlineCtx = { requestId, pipelineType: plan.pipeline_type };
+      const budget = createPipelineBudgetAccumulator(plan.budgets);
+      const budgetCtx = {
+        requestId,
+        pipelineId: plan.pipeline_type,
+        workflowStart,
+        toolCalls: 0,
+      };
 
       emitWorkflowEvent("WORKFLOW_START", { workflow_id: workflowId });
 
@@ -116,6 +130,15 @@ export function createChatPipeline(
             ? Math.max(64, Math.min(cfgCap, Math.floor(plan.budgets.token_budget * 0.5)))
             : cfgCap;
         const memoryEngine = createMemoryEngine(memoryStore);
+        const preMemoryBlocked = checkDeadlineBlocked(deadline, deadlineCtx);
+        if (preMemoryBlocked) {
+          emitWorkflowEvent("WORKFLOW_END", {
+            workflow_id: workflowId,
+            duration_ms: Date.now() - workflowStart,
+            status: "error",
+          });
+          return preMemoryBlocked;
+        }
         const memoryInv: EngineInvocation = {
           invocation_id: randomUUID(),
           engine_type: "memory",
@@ -146,7 +169,35 @@ export function createChatPipeline(
           },
           metadata: { trace_id: traceId, contract_version: "v1" },
         };
-        const memoryResult = await memoryEngine.invoke(memoryInv);
+        let memoryResult;
+        try {
+          memoryResult = await deadline.run(() => memoryEngine.invoke(memoryInv));
+        } catch (err) {
+          if (err instanceof RequestDeadlineExceededError && deadlineMs) {
+            emitWorkflowEvent("WORKFLOW_END", {
+              workflow_id: workflowId,
+              duration_ms: Date.now() - workflowStart,
+              status: "error",
+            });
+            return buildDeadlineExceededEnvelope({
+              requestId,
+              pipelineType: plan.pipeline_type,
+              deadlineMs,
+              latencyMs: Date.now() - workflowStart,
+            });
+          }
+          throw err;
+        }
+        budget.record(memoryResult.metrics);
+        const memoryBlocked = budget.checkBlocked(budgetCtx);
+        if (memoryBlocked) {
+          emitWorkflowEvent("WORKFLOW_END", {
+            workflow_id: workflowId,
+            duration_ms: Date.now() - workflowStart,
+            status: "blocked",
+          });
+          return memoryBlocked;
+        }
         if (memoryResult.status === "success" && memoryResult.result_artifacts[0]) {
           const art = memoryResult.result_artifacts[0];
           const inline = (art.content as { inline?: { citations?: Array<{ source: string; ref: string; span?: string }>; contextText?: string } })?.inline;
@@ -173,6 +224,15 @@ export function createChatPipeline(
         );
       }
 
+      const preExecBlocked = checkDeadlineBlocked(deadline, deadlineCtx);
+      if (preExecBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "error",
+        });
+        return preExecBlocked;
+      }
       const executionInvocationId = randomUUID();
       const executionInv: EngineInvocation = {
         invocation_id: executionInvocationId,
@@ -200,46 +260,22 @@ export function createChatPipeline(
         invocation_id: executionInvocationId,
       });
       const executionStart = Date.now();
-      // L2-05 Phase 1: Deadline enforcement for execution engine
       let executionResult;
       try {
-        if (deadlineMs) {
-          const remainingMs = deadlineMs - (executionStart - pipelineStart);
-          if (remainingMs <= 0) {
-            throw new RequestDeadlineExceededError(deadlineMs);
-          }
-          executionResult = await raceWithDeadline(
-            executionEngine.invoke(executionInv),
-            remainingMs
-          );
-        } else {
-          executionResult = await executionEngine.invoke(executionInv);
-        }
+        executionResult = await deadline.run(() => executionEngine.invoke(executionInv));
       } catch (err) {
-        if (err instanceof RequestDeadlineExceededError) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
           emitWorkflowEvent("WORKFLOW_END", {
             workflow_id: workflowId,
             duration_ms: Date.now() - workflowStart,
             status: "error",
           });
-          return {
-            request_id: requestId,
-            status: "error",
-            mode: "sync",
-            error: {
-              code: "DEADLINE_EXCEEDED",
-              message: `Pipeline exceeded deadline of ${deadlineMs}ms`,
-            },
-            telemetry: {
-              pipeline: plan.pipeline_type,
-              models_used: [],
-              tool_calls: 0,
-              tokens_in: 0,
-              tokens_out: 0,
-              cost_usd_est: 0,
-              latency_ms: Date.now() - workflowStart,
-            },
-          };
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+          });
         }
         throw err;
       }
@@ -251,6 +287,16 @@ export function createChatPipeline(
         cost_estimate_usd: executionResult.metrics?.cost_estimate_usd,
         tokens_used: executionResult.metrics?.tokens_used,
       });
+      budget.record(executionResult.metrics);
+      const execBlocked = budget.checkBlocked(budgetCtx);
+      if (execBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "blocked",
+        });
+        return execBlocked;
+      }
 
       if (executionResult.status !== "success") {
         emitWorkflowEvent("WORKFLOW_END", {
@@ -285,6 +331,15 @@ export function createChatPipeline(
           ? executionOutputArtifact
           : textToArtifact(prompt, randomUUID());
 
+      const preSynthBlocked = checkDeadlineBlocked(deadline, deadlineCtx);
+      if (preSynthBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "error",
+        });
+        return preSynthBlocked;
+      }
       const synthesisInvocationId = randomUUID();
       const synthesisInv: EngineInvocation = {
         invocation_id: synthesisInvocationId,
@@ -311,46 +366,24 @@ export function createChatPipeline(
         invocation_id: synthesisInvocationId,
       });
       const synthesisStart = Date.now();
-      // L2-05 Phase 1: Deadline enforcement for synthesis engine
       let synthesisResult;
       try {
-        if (deadlineMs) {
-          const remainingMs = deadlineMs - (synthesisStart - pipelineStart);
-          if (remainingMs <= 0) {
-            throw new RequestDeadlineExceededError(deadlineMs);
-          }
-          synthesisResult = await raceWithDeadline(
-            synthesisEngine.invoke(synthesisInv),
-            remainingMs
-          );
-        } else {
-          synthesisResult = await synthesisEngine.invoke(synthesisInv);
-        }
+        synthesisResult = await deadline.run(() => synthesisEngine.invoke(synthesisInv));
       } catch (err) {
-        if (err instanceof RequestDeadlineExceededError) {
+        if (err instanceof RequestDeadlineExceededError && deadlineMs) {
           emitWorkflowEvent("WORKFLOW_END", {
             workflow_id: workflowId,
             duration_ms: Date.now() - workflowStart,
             status: "error",
           });
-          return {
-            request_id: requestId,
-            status: "error",
-            mode: "sync",
-            error: {
-              code: "DEADLINE_EXCEEDED",
-              message: `Pipeline exceeded deadline of ${deadlineMs}ms`,
-            },
-            telemetry: {
-              pipeline: plan.pipeline_type,
-              models_used: [],
-              tool_calls: 0,
-              tokens_in: executionResult.metrics?.tokens_used ?? 0,
-              tokens_out: 0,
-              cost_usd_est: executionResult.metrics?.cost_estimate_usd ?? 0,
-              latency_ms: Date.now() - workflowStart,
-            },
-          };
+          return buildDeadlineExceededEnvelope({
+            requestId,
+            pipelineType: plan.pipeline_type,
+            deadlineMs,
+            latencyMs: Date.now() - workflowStart,
+            tokensIn: executionResult.metrics?.tokens_used ?? 0,
+            costUsdEst: executionResult.metrics?.cost_estimate_usd ?? 0,
+          });
         }
         throw err;
       }
@@ -362,6 +395,16 @@ export function createChatPipeline(
         cost_estimate_usd: synthesisResult.metrics?.cost_estimate_usd,
         tokens_used: synthesisResult.metrics?.tokens_used,
       });
+      budget.record(synthesisResult.metrics);
+      const synthBlocked = budget.checkBlocked(budgetCtx);
+      if (synthBlocked) {
+        emitWorkflowEvent("WORKFLOW_END", {
+          workflow_id: workflowId,
+          duration_ms: Date.now() - workflowStart,
+          status: "blocked",
+        });
+        return synthBlocked;
+      }
 
       const citations = retrievalContext?.citations?.length
         ? retrievalContext.citations.map((c) => ({
@@ -384,10 +427,7 @@ export function createChatPipeline(
         artifact_kind: a.artifact_kind,
       }));
 
-      const execMetrics = executionResult.metrics ?? {};
-      const synthMetrics = synthesisResult.metrics ?? {};
-      const tokensIn = (execMetrics.tokens_used ?? 0) + (synthMetrics.tokens_used ?? 0);
-      const costUsd = (execMetrics.cost_estimate_usd ?? 0) + (synthMetrics.cost_estimate_usd ?? 0);
+      const { tokens_in: tokensIn, cost_usd_est: costUsd } = budget.totals();
 
       emitWorkflowEvent("WORKFLOW_END", {
         workflow_id: workflowId,

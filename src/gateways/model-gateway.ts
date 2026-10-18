@@ -4,9 +4,37 @@
  * @see docs/SPEC/15_ModelGateway_Spec.md, L2-02 Phase 2
  */
 
+import { assertRuntimeModelGateway } from "../config/assert-production-model-gateway.js";
+import {
+  classifyGatewayTimeoutFailure,
+  createGatewayTimeoutError,
+} from "./gateway-timeout.js";
+import { classifyModelProviderFailure } from "./model-provider-retry.js";
+import { raceWithTimeout } from "../utils/race-with-timeout.js";
 import type { IModelGateway, ModelCompletionRequest, ModelCompletionResult } from "./types.js";
 import { getErrorMeta, isErrorCode } from "../contracts/errors.js";
 import type { ErrorCode } from "../contracts/errors.js";
+import type { ModelCapabilityRegistry, ModelRouteConfig, ModelSelectionContext } from "./model-routing.js";
+import { resolveModelRoute } from "./model-routing.js";
+
+export type { ModelRouteConfig, ModelCapabilityRegistry, ModelSelectionContext } from "./model-routing.js";
+export { resolveModelRoute } from "./model-routing.js";
+export {
+  classifyModelProviderFailure,
+  isRetryableModelProviderHttpStatus,
+  parseModelProviderErrorBody,
+} from "./model-provider-retry.js";
+export type {
+  ModelProviderFailureClassification,
+  ParsedModelProviderError,
+} from "./model-provider-retry.js";
+export {
+  createGatewayTimeoutError,
+  GatewayTimeoutError,
+  GATEWAY_TIMEOUT_SPEC,
+  isGatewayTimeoutError,
+} from "./gateway-timeout.js";
+export type { GatewayTimeoutScope, GatewayTimeoutSpec } from "./gateway-timeout.js";
 
 export interface ModelGatewayConfig {
   timeoutMs: number;
@@ -51,24 +79,12 @@ export interface ModelProviderConfig {
   output_cost_per_million_usd?: number;
 }
 
-export interface ModelRouteConfig {
-  provider: string;
-  model: string;
-}
-
-export interface ModelCapabilityRegistry {
-  [capability: string]: {
-    default?: ModelRouteConfig;
-    org?: Record<string, ModelRouteConfig>;
-    app?: Record<string, ModelRouteConfig>;
-    user?: Record<string, ModelRouteConfig>;
-  };
-}
-
 export interface ModelRoutingConfig {
   default_capability: string;
   providers: ModelProviderConfig[];
   registry: ModelCapabilityRegistry;
+  /** Runtime environment for production routing guards (WANT-023). */
+  runtime_env?: "dev" | "staging" | "production";
   /** Provider ID to use when primary fails. If not set, uses first provider as fallback. */
   fallback_provider?: string;
   /** Enable circuit breaker for providers */
@@ -90,13 +106,6 @@ export const CAPABILITY_TAXONOMY = {
 } as const;
 
 export type CapabilityType = keyof typeof CAPABILITY_TAXONOMY;
-
-export interface ModelSelectionContext {
-  capability?: string;
-  org_id?: string;
-  app_id?: string;
-  user_id?: string;
-}
 
 const DEFAULT_CONFIG: ModelGatewayConfig = {
   timeoutMs: 30_000,
@@ -321,10 +330,12 @@ class OpenAiCompatibleModelGateway implements IModelGateway {
     if (!resp.ok) {
       const status = resp.status;
       const bodyText = await resp.text();
+      const failure = classifyModelProviderFailure(status, bodyText);
+      const detail = bodyText.slice(0, 400);
       throw new ModelGatewayError(
-        `Model provider '${this.providerId}' HTTP ${status}: ${bodyText.slice(0, 400)}`,
-        "MODEL_FAILURE",
-        isRetryableModelProviderHttpStatus(status)
+        `Model provider '${this.providerId}' HTTP ${status} (${failure.code}, retryable=${failure.retryable}): ${detail}`,
+        failure.code,
+        failure.retryable
       );
     }
     const body = (await resp.json()) as {
@@ -366,27 +377,6 @@ function createProviderGateway(provider: ModelProviderConfig): IModelGateway {
   return new StubModelGateway({ defaultModel: provider.default_model });
 }
 
-export function resolveModelRoute(
-  registry: ModelCapabilityRegistry,
-  selection: ModelSelectionContext,
-  fallback: ModelRouteConfig
-): ModelRouteConfig {
-  const capability = selection.capability ?? "chat";
-  const routesForCapability = registry[capability];
-  if (!routesForCapability) return fallback;
-
-  if (selection.user_id && routesForCapability.user?.[selection.user_id]) {
-    return routesForCapability.user[selection.user_id];
-  }
-  if (selection.app_id && routesForCapability.app?.[selection.app_id]) {
-    return routesForCapability.app[selection.app_id];
-  }
-  if (selection.org_id && routesForCapability.org?.[selection.org_id]) {
-    return routesForCapability.org[selection.org_id];
-  }
-  return routesForCapability.default ?? fallback;
-}
-
 /**
  * Perform health check on a provider.
  * Returns latency and health status.
@@ -415,6 +405,19 @@ export function createProviderBackedModelGateway(
   config: ModelGatewayConfig & ModelRoutingConfig,
   selection: ModelSelectionContext
 ): IModelGateway {
+  if (config.runtime_env) {
+    assertRuntimeModelGateway(
+      {
+        env: config.runtime_env,
+        providers: config.providers.map((p) => ({ id: p.id, kind: p.kind })),
+        registry: config.registry,
+        default_capability: config.default_capability,
+        defaultModel: config.defaultModel,
+      },
+      selection
+    );
+  }
+
   const providers = new Map<string, IModelGateway>();
   const breakers = new Map<string, CircuitBreaker>();
 
@@ -519,18 +522,6 @@ export async function runProviderHealthChecks(
   return results;
 }
 
-const GATEWAY_TIMEOUT_MESSAGE = "Model gateway timeout";
-
-/**
- * HTTP statuses from an OpenAI-compatible provider where a retry may succeed.
- * 4xx client mistakes (except 408/429) and 409 conflicts are not retried.
- */
-export function isRetryableModelProviderHttpStatus(status: number): boolean {
-  if (status === 408 || status === 429) return true;
-  if (status >= 500 && status < 600) return true;
-  return false;
-}
-
 function transientNodeCauseCode(code: string | undefined): boolean {
   if (!code) return false;
   return (
@@ -552,10 +543,9 @@ function classifyRetryability(error: unknown): {
   if (error instanceof ModelGatewayError) {
     return { code: error.code, retryable: error.retryable, message: error.message };
   }
+  const timeoutFailure = classifyGatewayTimeoutFailure(error);
+  if (timeoutFailure) return timeoutFailure;
   if (error instanceof Error) {
-    if (error.message === GATEWAY_TIMEOUT_MESSAGE) {
-      return { code: "MODEL_FAILURE", retryable: true, message: error.message };
-    }
     if (error.name === "TypeError" && /\bfetch\b/i.test(error.message)) {
       return { code: "MODEL_FAILURE", retryable: true, message: error.message };
     }
@@ -608,12 +598,12 @@ export function withTimeoutAndRetry(
     async complete(req: ModelCompletionRequest): Promise<ModelCompletionResult> {
       let lastErr: unknown;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const timeoutPromise = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(GATEWAY_TIMEOUT_MESSAGE)), timeoutMs);
-          });
-          const result = await Promise.race([gateway.complete(req), timeoutPromise]);
+          const result = await raceWithTimeout(
+            gateway.complete(req),
+            timeoutMs,
+            createGatewayTimeoutError("model")
+          );
           return result;
         } catch (err) {
           lastErr = err;
@@ -624,8 +614,6 @@ export function withTimeoutAndRetry(
             classified.code,
             classified.retryable
           );
-        } finally {
-          if (timer) clearTimeout(timer);
         }
       }
       const classified = classifyRetryability(lastErr);
